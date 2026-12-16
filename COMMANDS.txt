@@ -1,0 +1,272 @@
+Single-cell RNA-seq analysis commands
+=====================================
+
+Run the stages in order, waiting for each job to finish. Replace uppercase input names with local paths.
+
+00. Setup
+---------
+
+export SCRNA_PROJECT_ROOT=/path/to/workspace/breast-scrna-seq
+export SCRNA_REPO_ROOT="$PWD"  # Run setup from the repository root
+export SCRNA_PYTHON=/path/to/workspace/scrna_env/bin/python3
+export SCRNA_SCVI_PYTHON=/path/to/scvi/environment/bin/python3
+
+export CELLRANGER_BIN=/path/to/cellranger
+export SCRNA_HBCA_DIR="$SCRNA_PROJECT_ROOT/references/hbca"
+SUBMIT="$SCRNA_REPO_ROOT/scripts/submit.sh"
+cd "$SCRNA_PROJECT_ROOT"
+
+bash "$SUBMIT" --help
+bash "$SUBMIT" --dry-run merge-studies
+
+The launcher writes logs under "$SCRNA_PROJECT_ROOT/logs". Use --dry-run before any stage to inspect its command without submitting a job. Run study-specific jobs from the project directory after exporting the variables above.
+For sample sheet preparation, place local FASTQs in Kumar_2023/fastq/ or Reed_2024/raw_fastq/ under SCRNA_PROJECT_ROOT.
+
+Murrow requires two local files under Murrow_2022:
+- analysis/demultiplexing/rds_rematch/batch3_donors.txt (one ID per line)
+- metadata/individual_samples.tsv (sample_id and batch columns for non-multiplexed samples)
+
+Gray and Murrow validation scripts read the existing 04_paper_validation data directories under analysis/inputs and analysis/outputs. The code lives in each study's paper_validation directory.
+
+01. Generate gene-count matrices with Cell Ranger
+--------------------------------------------------
+
+Inputs:
+- FASTQ files
+- sample sheet
+- Cell Ranger-compatible transcriptome reference
+
+Command pattern:
+
+bash "$SUBMIT" cellranger STUDY SAMPLE_SHEET TRANSCRIPTOME_REFERENCE CELLRANGER_OUTDIR
+
+Choose the sheet format that matches the data.
+- shared uses sample_id, fastq_dir and optional fastq_sample.
+- Gray_2022 processes the two-column sheet sequentially in one job.
+- Kumar_2023 uses sample IDs as FASTQ prefixes.
+- Reed_2024 uses the sheet from build_cellranger_samplesheet.py and checks status and FASTQ prefixes.
+
+Array sizes follow the number of data rows. For Murrow Batch 3, use the demultiplexing workflow in scripts/datasets/Murrow_2022/README.md.
+
+Outputs:
+- Cell Ranger outs directories
+- filtered feature-barcode matrices
+- Cell Ranger QC metrics
+
+02. Add metadata and perform per-sample quality control
+-------------------------------------------------------
+
+Inputs:
+- Cell Ranger filtered matrices
+- harmonized sample and donor metadata
+
+Processing:
+- construct AnnData objects
+- calculate count, detected-gene and mitochondrial QC metrics
+- perform the recorded rough filtering
+- identify doublets with Scrublet
+- apply the recorded MAD-based QC decisions
+- remove genes not detected in any retained cell
+
+Command pattern:
+
+For Kumar_2023 and Reed_2024, use a QC sheet with one row per sample and no blank lines.
+Place OUTPUT_ROOT under "$SCRNA_PROJECT_ROOT/STUDY".
+
+bash "$SUBMIT" qc STUDY QC_SHEET CELLRANGER_OUTDIR OUTPUT_ROOT
+
+For Gray, wait for both QC tasks to finish before filtering genes.
+
+bash "$SUBMIT" gray-qc
+bash "$SUBMIT" gray-filter
+
+For Murrow, submit the six Batch 3 demultiplexing steps as one job.
+
+sbatch "$SCRNA_REPO_ROOT/scripts/datasets/Murrow_2022/01_demultiplexing/run_batch3_demultiplexing.sbatch"
+
+Wait for the job to finish successfully before starting QC.
+
+bash "$SUBMIT" murrow-qc
+
+Outputs:
+- raw_with_metadata H5AD
+- qc_metrics H5AD
+- rough_filtered H5AD
+- scrublet H5AD
+- final QC and gene-filtered H5AD
+- QC metrics in each sample object
+
+03. Merge the final-QC objects
+------------------------------
+
+Inputs:
+- final QC, gene-filtered H5AD objects from all included samples
+
+Merge samples within each study, then combine the four objects using shared genes.
+
+bash "$SUBMIT" merge-studies
+
+bash "$SUBMIT" merge-all
+
+Outputs:
+- integration/merged/outputs/merged_h5ad/dataset_level_objects
+- integration/merged/outputs/merged_h5ad/dataset_level_common_gene_objects
+- integration/merged/outputs/merged_h5ad/merged_raw_counts.h5ad
+- integration/merged/outputs/manifests
+
+04. Normalize, select highly variable genes and calculate PCA
+-------------------------------------------------------------
+
+MERGED_RAW=$SCRNA_PROJECT_ROOT/integration/merged/outputs/merged_h5ad/merged_raw_counts.h5ad
+
+bash "$SUBMIT" normalize \
+  "$MERGED_RAW"
+
+Processing:
+- total-count normalization to CP10K
+- log1p transformation
+- highly variable gene selection
+- PCA
+
+Outputs:
+- integration/merged/outputs/normalized_h5ad
+- normalized H5AD, HVG table and PCA variance table
+
+05. Harmony batch integration
+-----------------------------
+
+Use matching local CP10K inputs for the 5,000-gene Harmony run. The default
+normalization job in step 04 uses 3,000 genes. Its variance summary cannot
+serve as the cell-by-PC score matrix. Supply the log-normalized object,
+PC scores, metadata and gene list from the same 5,000-gene run.
+
+Inputs:
+- normalized H5AD
+- PCA scores and metadata as TSVs with cell IDs in the first column
+- selected HVG table from the same run
+
+Command:
+
+bash "$SUBMIT" harmony \
+  LOGNORM_H5AD PCA_COORDINATES_TSV CELL_METADATA_TSV HVG_GENES_CSV
+
+Outputs:
+- integration/batch_integration/harmony/outputs
+- Harmony representation and integrated H5AD
+- parameter and supporting tables
+
+06. scVI batch integration
+--------------------------
+
+Inputs:
+- raw-count merged H5AD
+- selected HVG table
+
+Command:
+
+bash "$SUBMIT" scvi \
+  "$MERGED_RAW" HVG_GENES_CSV
+
+Outputs:
+- integration/batch_integration/scvi/outputs
+- scVI latent representation in obsm['X_scVI']
+- integrated H5AD and model or checkpoint outputs
+
+07. Cluster Harmony and scVI independently
+-------------------------------------------
+
+Inputs:
+- Harmony integrated H5AD
+- scVI integrated H5AD
+
+Commands:
+
+bash "$SUBMIT" cluster \
+  harmony HARMONY_INTEGRATED_H5AD X_pca_harmony
+
+bash "$SUBMIT" cluster \
+  scvi SCVI_INTEGRATED_H5AD X_scVI
+
+Processing:
+- neighbors and UMAP from the method-specific representation
+- Leiden clustering at resolutions 0.2, 0.5, 0.8, 1.0 and 1.5
+- marker ranking
+- cluster sizes, QC and composition summaries
+- manual annotation templates
+
+Outputs:
+- integration/clustering/harmony/outputs
+- integration/clustering/scvi/outputs
+
+Leiden 0.5 is the broad-annotation working resolution. Other resolutions are
+supporting diagnostics.
+
+08. Prepare broad-annotation review tables
+------------------------------------------
+
+Inputs for both integration methods:
+- HBCA_Supplementary_Table_3_top100_markers.tsv and HBCA_Supplementary_Table_4_level2_top100_markers.tsv under SCRNA_HBCA_DIR
+- rank_genes_leiden_0_5.csv
+- manual_annotation_template_leiden_0_5.csv
+- qc_summary_by_leiden_0_5.csv
+
+Command:
+
+bash "$SUBMIT" review \
+  SCVI_RANK_CSV SCVI_TEMPLATE_CSV SCVI_QC_CSV \
+  HARMONY_RANK_CSV HARMONY_TEMPLATE_CSV HARMONY_QC_CSV
+
+Output:
+- integration/annotation/inputs/review_tables
+
+The generated suggestions are reviewed using marker consistency, cluster QC and
+dataset or donor composition before labels are finalized.
+
+09. Apply the reviewed broad annotations
+----------------------------------------
+
+Inputs:
+- method-specific clustered H5AD
+- reviewed broad annotation CSV
+
+Commands:
+
+bash "$SUBMIT" annotate \
+  harmony HARMONY_CLUSTERED_H5AD HARMONY_REVIEWED_ANNOTATION_CSV
+
+bash "$SUBMIT" annotate \
+  scvi SCVI_CLUSTERED_H5AD SCVI_REVIEWED_ANNOTATION_CSV
+
+Outputs:
+- integration/annotation/outputs/harmony
+- integration/annotation/outputs/scvi
+- new annotated H5AD files; source clustered H5AD files remain unchanged
+
+10. Compare clusters and summarize donor composition
+----------------------------------------------------
+
+Use the two annotated H5AD files from step 09.
+
+"$SCRNA_PYTHON" "$SCRNA_REPO_ROOT/scripts/workflows/integration/04_clustering/02_compare_cluster_overlap.py" --harmony HARMONY_ANNOTATED_H5AD --scvi SCVI_ANNOTATED_H5AD --outdir integration/clustering/comparison/outputs
+
+"$SCRNA_PYTHON" "$SCRNA_REPO_ROOT/scripts/workflows/integration/06_reporting/donor_cell_fractions.py" --harmony HARMONY_ANNOTATED_H5AD --scvi SCVI_ANNOTATED_H5AD --outdir integration/annotation/outputs/donor_fractions
+
+11. Verify final objects
+------------------------
+
+find "$SCRNA_PROJECT_ROOT/integration" \
+  -type f -name '*.h5ad' -print | sort
+
+find "$SCRNA_PROJECT_ROOT/integration/annotation/outputs" \
+  -type f -name '*.h5ad' -exec sha256sum {} + \
+  > "$SCRNA_PROJECT_ROOT/integration/annotation/final_annotated_h5ad_sha256.txt"
+
+
+Optional validation against published matrices
+----------------------------------------------
+
+After preparing the published matrices and manifests, run one study at a time.
+
+bash "$SUBMIT" validate STUDY
+
+Gray_2022 uses one job. Kumar_2023 and Reed_2024 use the original 87- and 41-row correlation manifests. Murrow_2022 uses ten labels, one at a time. Adjust the validation array ranges in scripts/submit.sh if your manifests differ.
